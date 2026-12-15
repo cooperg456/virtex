@@ -1,0 +1,40 @@
+[build-system]
+requires = [
+    "scikit-build-core >= 0.11",
+    "nanobind >= 2.0",
+]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "virtexlib"
+version = "0.0.1"
+description = "A set of parallel tools for stochastic viral dynamics simulations using the chemical master equation"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">= 3.10"
+authors = [
+    { name = "Cooper Gray" },
+]
+dependencies = [
+    "numba-cuda",
+    "numpy<2.4"
+]
+keywords = [
+    "stochastic simulation",
+    "chemical master equation",
+    "gillespie",
+    "viral dynamics",
+    "virology",
+    "cuda",
+    "gpu",
+]
+
+[project.urls]
+Repository = "https://github.com/cooperg456/virtex"
+Issues = "https://github.com/cooperg456/virtex/issues"
+
+[tool.scikit-build]
+cmake.version = ">=3.27"
+minimum-version = "build-system.requires"
+build-dir = "build/{wheel_tag}"
+wheel.packages = ["src/virtex"]
