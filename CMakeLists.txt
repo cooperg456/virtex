@@ -35,7 +35,7 @@ find_package(nanobind CONFIG REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 
 nanobind_add_module(_virtex NB_STATIC
-    src/PyInterface.cpp
+        src/Interface.cpp
 )
 
 target_link_libraries(_virtex PRIVATE
