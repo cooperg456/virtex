@@ -28,14 +28,16 @@ class SsaResult:
     y_events: list[np.typing.NDArray[np.int32]] | None
 
 
-def ssa_solve(model: ReactionNetwork,
-              t_span: tuple[float, float],
-              y0: np.typing.NDArray[np.object_],
-              method: str = "Gillespie",
-              n_runs: int = 32,
-              t_eval: np.typing.NDArray[np.floating] | None = None,
-              events: Sequence[Callable[..., bool]] | None = None,
-            params: np.typing.NDArray | None = None,
+def ssa_solve(
+        model: ReactionNetwork,
+        t_span: tuple[float, float],
+        y0: np.typing.NDArray[np.object_],
+        method: str = "Gillespie",
+        n_runs: int = 32,
+        seed: int | None = None,
+        t_eval: np.typing.NDArray[np.floating] | None = None,
+        events: Sequence[Callable[..., bool]] | None = None,
+        params: np.typing.NDArray | None = None
 ) -> SsaResult:
 
     ##  holy input checking
@@ -54,6 +56,10 @@ def ssa_solve(model: ReactionNetwork,
     n_runs = int(n_runs)
     if not n_runs % 32 == 0 or not n_runs > 0:
         raise ValueError("Requires n_runs to be positive and a multiple of 32")
+
+    if seed is not None:
+        if not seed >= 0 or not isinstance(seed, Integral):
+            raise ValueError("Requires seed to be nonnegative Integral")
 
     if t_eval is not None:
         t_eval = np.asarray(t_eval, dtype=np.float32)
@@ -120,20 +126,26 @@ def ssa_solve(model: ReactionNetwork,
     rates_lto_ir = _generate_lto_ir(model._rates, "user_rates")
     events_lto_ir = _generate_lto_ir(events or (), "user_events")
 
+    ##  seed run
+    if seed is None:
+        rng = np.random.default_rng()
+        seed = rng.integers(low=0, high=np.iinfo(np.ulonglong).max, dtype=np.ulonglong)
+
     ##  run solver
     if method == "Gillespie":
         y, t_events, y_events = _ssa_solve(
             n_runs,
             model._reactants.shape[0],
             model._reactants.shape[1],
-            t_eval.tolist(),
-            y0s.ravel().tolist(),
-            reactants.ravel().tolist(),
-            products.ravel().tolist(),
-            params.ravel().tolist(),
-            terminals,
+            t_eval.astype(np.float32),
+            y0s.ravel().astype(np.int32),
+            reactants.ravel().astype(np.int32),
+            products.ravel().astype(np.int32),
+            params.ravel().astype(np.float32),
+            np.asarray(terminals, dtype=np.int32),
             rates_lto_ir,
             events_lto_ir,
+            seed
         )
     else:
         raise ValueError(f"Method '{method}' does not exist")

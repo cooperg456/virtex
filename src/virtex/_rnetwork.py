@@ -21,7 +21,10 @@ class Par:
     Used to implement lazy evaluation of parameter sweeps.
     """
 
-    def __init__(self, index: int) -> None:
+    def __init__(
+            self,
+            index: int
+    ) -> None:
         if index < 0:
             raise ValueError("Index cannot be negative")
         self._i = index
