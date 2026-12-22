@@ -8,13 +8,17 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
 #include <cuda_runtime.h>
 #include <nvJitLink.h>
+#include <cudss.h>
+#include <cublas_v2.h>
 
 #include <algorithm>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -31,6 +35,7 @@ using input_array = nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::
 static std::string fatbin_path;
 static cudaLibrary_t cuda_library = nullptr;
 static cudaKernel_t ssa_kernel = nullptr;
+static cudaKernel_t fsp_kernel = nullptr;
 
 static void set_fatbin_path(const std::string& path)
 {
@@ -42,6 +47,46 @@ static void cuda_check(const cudaError_t err)
 	if (err != cudaSuccess)
 	{
 		throw std::runtime_error(std::string("CUDA error: ") + cudaGetErrorString(err));
+	}
+}
+
+
+const char* cudssGetErrorString(cudssStatus_t status) {
+	switch (status) {
+		case CUDSS_STATUS_SUCCESS:
+			return "CUDSS_STATUS_SUCCESS: The operation completed successfully.";
+		case CUDSS_STATUS_NOT_INITIALIZED:
+			return "CUDSS_STATUS_NOT_INITIALIZED: Input operand or opaque object was not properly initialized.";
+		case CUDSS_STATUS_ALLOC_FAILED:
+			return "CUDSS_STATUS_ALLOC_FAILED: Host or device resource allocation failed.";
+		case CUDSS_STATUS_INVALID_VALUE:
+			return "CUDSS_STATUS_INVALID_VALUE: Incorrect value, negative size, or unexpected NULL pointer passed.";
+		case CUDSS_STATUS_NOT_SUPPORTED:
+			return "CUDSS_STATUS_NOT_SUPPORTED: Unsupported parameter or configuration.";
+		case CUDSS_STATUS_EXECUTION_FAILED:
+			return "CUDSS_STATUS_EXECUTION_FAILED: GPU program or kernel launch failed.";
+		case CUDSS_STATUS_INTERNAL_ERROR:
+			return "CUDSS_STATUS_INTERNAL_ERROR: An internal cuDSS operation failed.";
+		case CUDSS_STATUS_IR_FAILED:
+			return "CUDSS_STATUS_IR_FAILED: Iterative refinement failed to meet convergence tolerance.";
+		default:
+			return "Unknown cuDSS status code.";
+	}
+}
+
+static void cudss_check(const cudssStatus_t err)
+{
+	if (err != CUDSS_STATUS_SUCCESS)
+	{
+		throw std::runtime_error(std::string("CUDSS error: ") + cudssGetErrorString(err));
+	}
+}
+
+static void cublas_check(const cublasStatus_t err)
+{
+	if (err != CUBLAS_STATUS_SUCCESS)
+	{
+		throw std::runtime_error(std::string("cuBLAS error: ") + cublasGetStatusString(err));
 	}
 }
 
@@ -78,6 +123,16 @@ public:
 		cuda_check(cudaMemcpy(data, d_buffer, _size, cudaMemcpyDeviceToHost));
 	}
 
+	void fill_value(const T& value)
+	{
+		cuda_check(cudaMemset(d_buffer, value, _size));
+	}
+
+	void set_value(const T& value, size_t index = 0)
+	{
+		cuda_check(cudaMemcpy(d_buffer + index, &value, sizeof(T), cudaMemcpyHostToDevice));
+	}
+
 	T* get_ptr()
 	{
 		return d_buffer;
@@ -86,6 +141,17 @@ public:
 	size_t size() const
 	{
 		return _size / sizeof(T);
+	}
+
+	nb::ndarray<nb::numpy, T, nb::ndim<1>> to_numpy()
+	{
+		T* host = new T[std::max<size_t>(size(), 1)];
+		copy_from(host);
+		const nb::capsule owner(host, [](void* p) noexcept
+		{
+			delete[] static_cast<T*>(p);
+		});
+		return nb::ndarray<nb::numpy, T, nb::ndim<1>>(host, {size()}, owner);
 	}
 
 private:
@@ -139,18 +205,6 @@ static void link_to(
 	cuda_check(cudaLibraryGetKernel(&ker, cuda_library, ker_name.c_str()));
 }
 
-template <typename T>
-static nb::ndarray<nb::numpy, T, nb::ndim<1>> to_numpy(const device_buffer<T>& buffer)
-{
-	T* host = new T[std::max<size_t>(buffer.size(), 1)];
-	buffer.copy_from(host);
-	const nb::capsule owner(host, [](void* p) noexcept
-	{
-		delete[] static_cast<T*>(p);
-	});
-	return nb::ndarray<nb::numpy, T, nb::ndim<1>>(host, {buffer.size()}, owner);
-}
-
 static nb::tuple ssa_solve(
 	const int n_runs,
 	const int nr,
@@ -181,18 +235,22 @@ static nb::tuple ssa_solve(
 	cudaFuncAttributes attr{};
 	cuda_check(cudaFuncGetAttributes(&attr, ssa_kernel));
 	int n_sms;
-	cudaDeviceGetAttribute(&n_sms, cudaDevAttrMultiProcessorCount, 0);
+	cuda_check(cudaDeviceGetAttribute(&n_sms, cudaDevAttrMultiProcessorCount, 0));
 
 	int block = 0;
-	for (int b = 32; b <= 1024; b *= 2)
+	for (int b = 32; b <= attr.maxThreadsPerBlock; b *= 2)
 	{
-		if (n_runs % b == 0 && b <= attr.maxThreadsPerBlock && (block == 0 || n_systems / b >= static_cast<size_t>(n_sms)))
+		if (n_runs % b == 0 && (block == 0 || n_systems / b >= static_cast<size_t>(n_sms)))
 		{
 			block = b;
 		}
 	}
-
+	if (block == 0)
+	{
+		throw std::runtime_error("could not find a suitable block size");
+	}
 	const auto grid = static_cast<unsigned int>(n_systems / block);
+
 	const size_t shared = 2 * nr * nx * sizeof(int) + n_par * sizeof(float);
 	if (shared > 48 * 1024)
 	{
@@ -239,11 +297,149 @@ static nb::tuple ssa_solve(
 	cuda_check(cudaLaunchKernel(reinterpret_cast<const void*>(ssa_kernel), dim3(grid), dim3(block), args, shared, nullptr));
 	cuda_check(cudaDeviceSynchronize());
 
-	return nb::make_tuple(to_numpy(d_y), to_numpy(d_te), to_numpy(d_ye));
+	return nb::make_tuple(d_y.to_numpy(), d_te.to_numpy(), d_ye.to_numpy());
 }
 
-NB_MODULE(_virtex, m)
+static nb::tuple fsp_solve(
+	const int nr,
+	const int nx,
+	const int y0,
+	const int ne,
+	const input_array<int>& reactants,
+	const input_array<int>& products,
+	const input_array<int>& points,
+	const nb::bytes& ir0,
+	const nb::bytes& ir1)
 {
+	const int n_states = static_cast<int>(points.size()) / nx;
+
+	if (nx > MAX_SSA_SPECIES || nr > MAX_SSA_REACTIONS || ne > MAX_SSA_EVENTS)
+	{
+		throw std::invalid_argument("model exceeds MAX_SSA_SPECIES, MAX_SSA_REACTIONS or MAX_SSA_EVENTS");
+	}
+	link_to(fsp_kernel, "fsp_kernel", {ir0, ir1}, {"user_rates", "user_events"});
+
+	auto d_reactants = device_buffer(reactants.data(), reactants.size());
+	auto d_products = device_buffer(products.data(), products.size());
+	auto d_points = device_buffer(points.data(), points.size());
+
+	auto d_pi = device_buffer<float>(n_states);
+	d_pi.fill_value(0);
+	d_pi.set_value(1.0f, y0);
+
+	auto d_s = device_buffer<float>(n_states * ne);
+	d_s.fill_value(0);
+
+	auto d_T_val = device_buffer<float>(n_states * (nr + 1));
+	auto d_T_col = device_buffer<int>(n_states * (nr + 1));
+	auto d_T_row = device_buffer<int>(n_states + 1);
+	d_T_val.fill_value(0);
+	d_T_row.set_value(0, 0);
+
+	auto d_z = device_buffer<float>(n_states);
+
+	int grid = 0;
+	int block = 0;
+	cuda_check(cudaOccupancyMaxPotentialBlockSize(&grid, &block, reinterpret_cast<const void*>(fsp_kernel), 0, 0));
+
+	int a_nr = nr;
+	int a_nx = nx;
+	int a_ne = ne;
+	int a_n_states = n_states;
+	int* a_reactants = d_reactants.get_ptr();
+	int* a_products = d_products.get_ptr();
+	int* a_points = d_points.get_ptr();
+	float* a_s = d_s.get_ptr();
+	float* a_T_val = d_T_val.get_ptr();
+	int* a_T_col = d_T_col.get_ptr();
+	int* a_T_row = d_T_row.get_ptr();
+	void* args[] = {
+		&a_nr, &a_nx, &a_ne, &a_n_states,
+		&a_reactants, &a_products, &a_points,
+		&a_s, &a_T_val, &a_T_col, &a_T_row
+	};
+
+	cuda_check(cudaLaunchKernel(reinterpret_cast<const void*>(fsp_kernel), dim3(grid), dim3(block), args, 0, nullptr));
+	cuda_check(cudaDeviceSynchronize());
+
+	const size_t slots = nr + 1;
+	std::vector<int> row(n_states + 1);
+	std::vector<int> col(n_states * slots);
+	std::vector<float> val(n_states * slots);
+	d_T_row.copy_from(row.data());
+	d_T_col.copy_from(col.data());
+	d_T_val.copy_from(val.data());
+
+	std::inclusive_scan(row.begin(), row.end(), row.begin());
+	const int nnz = row[n_states];
+
+	for (int i = 0; i < n_states; i++)
+	{
+		const size_t from = i * slots;
+		const int count = row[i + 1] - row[i];
+		std::copy_n(col.begin() + from, count, col.begin() + row[i]);
+		std::copy_n(val.begin() + from, count, val.begin() + row[i]);
+	}
+
+	d_T_row.copy_to(row.data());
+	d_T_col.copy_to(col.data());
+	d_T_val.copy_to(val.data());
+
+	cudssHandle_t handle;
+	cudssConfig_t config;
+	cudssData_t data;
+	cudssMatrix_t T;
+	cudssMatrix_t z;
+	cudssMatrix_t pi;
+
+	cudss_check(cudssCreate(&handle));
+	cudss_check(cudssConfigCreate(&config));
+	cudss_check(cudssDataCreate(handle, &data));
+
+	cudss_check(cudssMatrixCreateCsr(&T, n_states, n_states, nnz,
+		d_T_row.get_ptr(), nullptr, d_T_col.get_ptr(), d_T_val.get_ptr(),
+		CUDA_R_32I, CUDA_R_32I, CUDA_R_32F,
+		CUDSS_MTYPE_GENERAL, CUDSS_MVIEW_FULL, CUDSS_BASE_ZERO));
+	cudss_check(cudssMatrixCreateDn(&z, n_states, 1, n_states, d_z.get_ptr(), CUDA_R_32F, CUDSS_LAYOUT_COL_MAJOR));
+	cudss_check(cudssMatrixCreateDn(&pi, n_states, 1, n_states, d_pi.get_ptr(), CUDA_R_32F, CUDSS_LAYOUT_COL_MAJOR));
+
+	cudssSolveMode_t solve_mode = CUDSS_SOLVE_MODE_TRANSPOSE;
+	cudss_check(cudssConfigSet(config, CUDSS_CONFIG_SOLVE_MODE, &solve_mode, sizeof(cudssSolveMode_t)));
+
+	cudss_check(cudssExecute(handle, CUDSS_PHASE_ANALYSIS, config, data, T, z, pi));
+	cudss_check(cudssExecute(handle, CUDSS_PHASE_FACTORIZATION, config, data, T, z, pi));
+	cudss_check(cudssExecute(handle, CUDSS_PHASE_SOLVE, config, data, T, z, pi));
+
+	cudss_check(cudssConfigDestroy(config));
+	cudss_check(cudssDataDestroy(handle, data));
+	cudss_check(cudssMatrixDestroy(T));
+	cudss_check(cudssMatrixDestroy(z));
+	cudss_check(cudssMatrixDestroy(pi));
+	cudss_check(cudssDestroy(handle));
+
+	cublasHandle_t blas;
+	cublas_check(cublasCreate(&blas));
+
+	auto d_p = device_buffer<float>(ne);
+	const float alpha = -1.0f;
+	const float beta = 0.0f;
+	cublas_check(cublasSgemv(blas, CUBLAS_OP_T, n_states, ne, &alpha,
+		d_s.get_ptr(), n_states, d_z.get_ptr(), 1, &beta, d_p.get_ptr(), 1));
+
+	cublas_check(cublasDestroy(blas));
+
+	std::vector<float> p(ne);
+	d_p.copy_from(p.data());
+	float p_error = 1.0f;
+	for (const float v : p)
+	{
+		p_error -= v;
+	}
+	return nb::make_tuple(d_p.to_numpy(), p_error);
+}
+
+NB_MODULE(_virtex, m) {
 	m.def("_set_fatbin_path", &set_fatbin_path);
 	m.def("_ssa_solve", &ssa_solve);
+	m.def("_fsp_solve", &fsp_solve);
 }

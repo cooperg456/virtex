@@ -37,7 +37,7 @@ def ssa_solve(
         seed: int | None = None,
         t_eval: np.typing.NDArray[np.floating] | None = None,
         events: Sequence[Callable[..., bool]] | None = None,
-        params: np.typing.NDArray | None = None
+        params: np.typing.NDArray[np.floating] | None = None
 ) -> SsaResult:
 
     ##  holy input checking

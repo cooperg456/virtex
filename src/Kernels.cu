@@ -216,3 +216,120 @@ void ssa_kernel(
         saved++;
     }
 }
+
+__device__
+static int get_index(const int* points, const int n_states, const int nx, const int* y)
+{
+    int lo = 0;
+    int hi = n_states - 1;
+    while (lo <= hi)
+    {
+        const int mid = lo + (hi - lo) / 2;
+        const int* p = points + static_cast<size_t>(mid) * nx;
+
+        int cmp = 0;
+        for (int m = 0; m < nx && cmp == 0; m++)
+        {
+            cmp = (p[m] > y[m]) - (p[m] < y[m]);
+        }
+
+        if (cmp == 0)
+        {
+            return mid;
+        }
+        if (cmp < 0)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid - 1;
+        }
+    }
+    return -1;
+}
+
+extern "C" __global__
+void fsp_kernel(
+    const int n_reactions,
+    const int n_reactants,
+    const int n_events,
+    const int n_states,
+    const int* d_reactants,
+    const int* d_products,
+    const int* d_points,
+    float* d_s,
+    float* d_T_val,
+    int* d_T_col,
+    int* d_T_row)
+{
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = blockDim.x * gridDim.x;
+    for (int i = index; i < n_states; i += stride)
+    {
+        float a[MAX_SSA_REACTIONS];
+        const float a0 = propensities(0, n_reactants, n_reactions, d_points + i * n_reactants, d_reactants, nullptr, a);
+
+        int cols[MAX_SSA_REACTIONS + 1];
+        float vals[MAX_SSA_REACTIONS + 1];
+        cols[0] = i;
+        vals[0] = -a0;
+        int nnz = 1;
+
+        for (int j = 0; j < n_reactions; j++)
+        {
+            if (a[j] == 0.0f)
+            {
+                continue;
+            }
+
+            int new_point[MAX_SSA_SPECIES];
+            for (int k = 0; k < n_reactants; k++)
+            {
+                new_point[k] = d_points[i * n_reactants + k] - d_reactants[j * n_reactants + k] + d_products[j * n_reactants + k];
+            }
+            int new_point_idx = get_index(d_points, n_states, n_reactants, new_point);
+
+            float e[MAX_SSA_EVENTS];
+            user_events(e, 0.0f, new_point, nullptr);
+
+            int event = -1;
+            for (int k = 0; k < n_events; k++)
+            {
+                if (e[k] != 0.0f)
+                {
+                    event = k;
+                    break;
+                }
+            }
+
+            if (event >= 0)
+            {
+                d_s[event * n_states + i] += a[j];
+            }
+            else if (new_point_idx >= 0)
+            {
+                int k = 0;
+                while (k < nnz && cols[k] != new_point_idx)
+                {
+                    k++;
+                }
+                if (k == nnz)
+                {
+                    cols[nnz] = new_point_idx;
+                    vals[nnz] = 0.0f;
+                    nnz++;
+                }
+                vals[k] += a[j];
+            }
+        }
+
+        for (int k = 0; k < nnz; k++)
+        {
+            d_T_col[i * (n_reactions + 1) + k] = cols[k];
+            d_T_val[i * (n_reactions + 1) + k] = vals[k];
+        }
+
+        d_T_row[i + 1] = nnz;
+    }
+}

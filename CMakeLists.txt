@@ -33,17 +33,21 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Python 3.10 REQUIRED COMPONENTS Interpreter Development.Module)
 find_package(nanobind CONFIG REQUIRED)
 find_package(CUDAToolkit REQUIRED)
+find_package(cudss REQUIRED)
 
 nanobind_add_module(_virtex NB_STATIC
         src/Interface.cpp
 )
 
 target_link_libraries(_virtex PRIVATE
-    CUDA::cudart_static
-    CUDA::curand_static
-    CUDA::nvJitLink_static
-    CUDA::nvptxcompiler_static
+    CUDA::cudart
+    CUDA::curand
+    CUDA::cublas
+    CUDA::nvJitLink
+    cudss
 )
+
+set_target_properties(_virtex PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
 
 ################################################################################
 ##  python stub

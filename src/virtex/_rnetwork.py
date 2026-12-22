@@ -51,9 +51,9 @@ class ReactionNetwork:
         if len(self._reactants.shape) != 2 or len(self._products.shape) != 2:
             raise ValueError("Requires reactants and products are 2D Array")
         if not (self._reactants.shape[0] == self._products.shape[0] == len(self._rates)):
-            raise ValueError("Requires: reactants.shape[0] == products.shape[0] == len(rates)")
+            raise ValueError("Requires reactants.shape[0] == products.shape[0] == len(rates)")
         if not (self._reactants.shape[1] == self._products.shape[1]):
-            raise ValueError("Requires: reactants.shape[1] == products.shape[1]")
+            raise ValueError("Requires reactants.shape[1] == products.shape[1]")
         if not all((isinstance(a, Integral) and a >= 0) or isinstance(a, Par) for a in self._reactants.flat):
             raise ValueError("Requires reactants to be nonnegative Integral or Par")
         if not all((isinstance(a, Integral) and a >= 0) or isinstance(a, Par) for a in self._products.flat):
