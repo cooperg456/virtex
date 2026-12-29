@@ -17,8 +17,12 @@
 #include <cudss.h>
 #include <cublas_v2.h>
 
+#include <dlfcn.h>
+
+#include <filesystem>
 #include <algorithm>
 #include <numeric>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -36,6 +40,21 @@ static std::string fatbin_path;
 static cudaLibrary_t cuda_library = nullptr;
 static cudaKernel_t ssa_kernel = nullptr;
 static cudaKernel_t fsp_kernel = nullptr;
+
+static std::string find_mtlayer()
+{
+	Dl_info info{};
+	if (dladdr(reinterpret_cast<void*>(&cudssCreate), &info) != 0 && info.dli_fname != nullptr)
+	{
+		const auto path = std::filesystem::path(info.dli_fname).parent_path() / "libcudss_mtlayer_gomp.so";
+		if (std::filesystem::exists(path))
+		{
+			return path.string();
+		}
+	}
+	std::fprintf(stderr, "virtex: cuDSS threading layer not found, using single-threaded mode\n");
+	return {};
+}
 
 static void set_fatbin_path(const std::string& path)
 {
@@ -390,6 +409,18 @@ static nb::tuple fsp_solve(
 	cudssMatrix_t s;
 
 	cudss_check(cudssCreate(&handle));
+	cudssReorderingAlg_t reordering_alg;
+
+	static const std::string mtlayer = find_mtlayer();
+	if (!mtlayer.empty())
+	{
+		cudss_check(cudssSetThreadingLayer(handle, mtlayer.c_str()));
+		reordering_alg = CUDSS_REORDERING_ALG_NESTED_DISSECTION;
+	}
+	else
+	{
+		reordering_alg = CUDSS_REORDERING_ALG_AMD;
+	}
 	cudss_check(cudssConfigCreate(&config));
 	cudss_check(cudssDataCreate(handle, &data));
 
@@ -401,7 +432,6 @@ static nb::tuple fsp_solve(
 	cudss_check(cudssMatrixCreateDn(&w, n_states, ne, n_states, d_w.get_ptr(), CUDA_R_32F, CUDSS_LAYOUT_COL_MAJOR));
 	cudss_check(cudssMatrixCreateDn(&s, n_states, ne, n_states, d_s.get_ptr(), CUDA_R_32F, CUDSS_LAYOUT_COL_MAJOR));
 
-	cudssReorderingAlg_t reordering_alg = CUDSS_REORDERING_ALG_AMD;
 	cudss_check(cudssConfigSet(config, CUDSS_CONFIG_REORDERING_ALG, &reordering_alg, sizeof(cudssReorderingAlg_t)));
 
 	cudss_check(cudssExecute(handle, CUDSS_PHASE_ANALYSIS, config, data, T, z, s));
