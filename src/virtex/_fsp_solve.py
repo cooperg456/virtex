@@ -24,6 +24,7 @@ from ._virtex import _fsp_solve
 class FspResult:
     p_events: np.typing.NDArray[np.float32]
     p_error: np.float32
+    t_events: np.typing.NDArray[np.float32]
 
 
 def fsp_solve(
@@ -44,21 +45,17 @@ def fsp_solve(
     events = tuple(events)
 
     if len(pre.shape) != 2:
-        raise ValueError("Requires reactants and products are 2D Array")
+        raise ValueError("Requires pre to be a 2D Array")
     if not (pre.shape[1] == len(y0)):
-        raise ValueError("Requires reactants.shape[0] == products.shape[0] == len(rates)")
-    if not all((isinstance(a, Integral) and a >= 0) for a in pre.flat):
-        raise ValueError("Requires reactants to be nonnegative Integral")
+        raise ValueError("Requires pre.shape[1] == len(y0)")
+    if not np.issubdtype(pre.dtype, np.integer):
+        raise ValueError("Requires pre to be an integer Array")
 
     for y in np.concatenate((y0, model._reactants.flat, model._products.flat)):
         if isinstance(y, Par):
             raise ValueError(f"Par() is not supported by this solver")
 
     pre = pre[np.lexsort(pre.T[::-1])]
-    if np.any(np.all(pre[1:] == pre[:-1], axis=1)):
-        raise ValueError("Requires rows of pre to be unique")
-    if any(any(event(0, p, None) for event in events) for p in pre):
-        raise ValueError("Requires rows of pre to be transient")
 
     y0_idx = np.flatnonzero((pre == y0.astype(np.int32)).all(axis=1))
     if not y0_idx.size == 1:
@@ -74,7 +71,7 @@ def fsp_solve(
 
 
     ##  run solver
-    p_events, p_error = _fsp_solve(
+    p_events, p_error, t_events = _fsp_solve(
         model._reactants.shape[0],
         model._reactants.shape[1],
         y0_idx,
@@ -86,4 +83,4 @@ def fsp_solve(
         events_lto_ir
     )
 
-    return FspResult(p_events, p_error)
+    return FspResult(p_events, p_error, t_events)

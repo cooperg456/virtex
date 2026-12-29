@@ -82,14 +82,6 @@ static void cudss_check(const cudssStatus_t err)
 	}
 }
 
-static void cublas_check(const cublasStatus_t err)
-{
-	if (err != CUBLAS_STATUS_SUCCESS)
-	{
-		throw std::runtime_error(std::string("cuBLAS error: ") + cublasGetStatusString(err));
-	}
-}
-
 template <typename T>
 class device_buffer {
 public:
@@ -131,6 +123,13 @@ public:
 	void set_value(const T& value, size_t index = 0)
 	{
 		cuda_check(cudaMemcpy(d_buffer + index, &value, sizeof(T), cudaMemcpyHostToDevice));
+	}
+
+	T get_value(size_t index = 0)
+	{
+		T value;
+		cuda_check(cudaMemcpy(&value, d_buffer + index, sizeof(T), cudaMemcpyDeviceToHost));
+		return value;
 	}
 
 	T* get_ptr()
@@ -323,10 +322,6 @@ static nb::tuple fsp_solve(
 	auto d_products = device_buffer(products.data(), products.size());
 	auto d_points = device_buffer(points.data(), points.size());
 
-	auto d_pi = device_buffer<float>(n_states);
-	d_pi.fill_value(0);
-	d_pi.set_value(1.0f, y0);
-
 	auto d_s = device_buffer<float>(n_states * ne);
 	d_s.fill_value(0);
 
@@ -336,7 +331,8 @@ static nb::tuple fsp_solve(
 	d_T_val.fill_value(0);
 	d_T_row.set_value(0, 0);
 
-	auto d_z = device_buffer<float>(n_states);
+	auto d_z = device_buffer<float>(n_states * ne);
+	auto d_w = device_buffer<float>(n_states * ne);
 
 	int grid = 0;
 	int block = 0;
@@ -390,7 +386,8 @@ static nb::tuple fsp_solve(
 	cudssData_t data;
 	cudssMatrix_t T;
 	cudssMatrix_t z;
-	cudssMatrix_t pi;
+	cudssMatrix_t w;
+	cudssMatrix_t s;
 
 	cudss_check(cudssCreate(&handle));
 	cudss_check(cudssConfigCreate(&config));
@@ -400,42 +397,56 @@ static nb::tuple fsp_solve(
 		d_T_row.get_ptr(), nullptr, d_T_col.get_ptr(), d_T_val.get_ptr(),
 		CUDA_R_32I, CUDA_R_32I, CUDA_R_32F,
 		CUDSS_MTYPE_GENERAL, CUDSS_MVIEW_FULL, CUDSS_BASE_ZERO));
-	cudss_check(cudssMatrixCreateDn(&z, n_states, 1, n_states, d_z.get_ptr(), CUDA_R_32F, CUDSS_LAYOUT_COL_MAJOR));
-	cudss_check(cudssMatrixCreateDn(&pi, n_states, 1, n_states, d_pi.get_ptr(), CUDA_R_32F, CUDSS_LAYOUT_COL_MAJOR));
+	cudss_check(cudssMatrixCreateDn(&z, n_states, ne, n_states, d_z.get_ptr(), CUDA_R_32F, CUDSS_LAYOUT_COL_MAJOR));
+	cudss_check(cudssMatrixCreateDn(&w, n_states, ne, n_states, d_w.get_ptr(), CUDA_R_32F, CUDSS_LAYOUT_COL_MAJOR));
+	cudss_check(cudssMatrixCreateDn(&s, n_states, ne, n_states, d_s.get_ptr(), CUDA_R_32F, CUDSS_LAYOUT_COL_MAJOR));
 
-	cudssSolveMode_t solve_mode = CUDSS_SOLVE_MODE_TRANSPOSE;
-	cudss_check(cudssConfigSet(config, CUDSS_CONFIG_SOLVE_MODE, &solve_mode, sizeof(cudssSolveMode_t)));
+	cudssReorderingAlg_t reordering_alg = CUDSS_REORDERING_ALG_AMD;
+	cudss_check(cudssConfigSet(config, CUDSS_CONFIG_REORDERING_ALG, &reordering_alg, sizeof(cudssReorderingAlg_t)));
 
-	cudss_check(cudssExecute(handle, CUDSS_PHASE_ANALYSIS, config, data, T, z, pi));
-	cudss_check(cudssExecute(handle, CUDSS_PHASE_FACTORIZATION, config, data, T, z, pi));
-	cudss_check(cudssExecute(handle, CUDSS_PHASE_SOLVE, config, data, T, z, pi));
+	cudss_check(cudssExecute(handle, CUDSS_PHASE_ANALYSIS, config, data, T, z, s));
+	cudss_check(cudssExecute(handle, CUDSS_PHASE_FACTORIZATION, config, data, T, z, s));
+	cudss_check(cudssExecute(handle, CUDSS_PHASE_SOLVE, config, data, T, z, s));
+	cudss_check(cudssExecute(handle, CUDSS_PHASE_SOLVE, config, data, T, w, z));
 
 	cudss_check(cudssConfigDestroy(config));
 	cudss_check(cudssDataDestroy(handle, data));
 	cudss_check(cudssMatrixDestroy(T));
 	cudss_check(cudssMatrixDestroy(z));
-	cudss_check(cudssMatrixDestroy(pi));
+	cudss_check(cudssMatrixDestroy(w));
+	cudss_check(cudssMatrixDestroy(s));
 	cudss_check(cudssDestroy(handle));
 
-	cublasHandle_t blas;
-	cublas_check(cublasCreate(&blas));
-
-	auto d_p = device_buffer<float>(ne);
-	const float alpha = -1.0f;
-	const float beta = 0.0f;
-	cublas_check(cublasSgemv(blas, CUBLAS_OP_T, n_states, ne, &alpha,
-		d_s.get_ptr(), n_states, d_z.get_ptr(), 1, &beta, d_p.get_ptr(), 1));
-
-	cublas_check(cublasDestroy(blas));
-
-	std::vector<float> p(ne);
-	d_p.copy_from(p.data());
+	auto* p_host = new float[std::max<size_t>(ne, 1)];
+	auto* t_host = new float[std::max<size_t>(ne, 1)];
 	float p_error = 1.0f;
-	for (const float v : p)
+
+	for (int i = 0; i < ne; i++)
 	{
-		p_error -= v;
+		const float p = -d_z.get_value(y0 + i * n_states);
+		const float m = d_w.get_value(y0 + i * n_states);
+		p_host[i] = p;
+		t_host[i] = p > 0.0f ? m / p : std::numeric_limits<float>::quiet_NaN();
+		p_error -= p;
 	}
-	return nb::make_tuple(d_p.to_numpy(), p_error);
+
+	const nb::capsule p_owner(p_host, [](void* ptr) noexcept
+	{
+		delete[] static_cast<float*>(ptr);
+	});
+	const nb::capsule t_owner(t_host, [](void* ptr) noexcept
+	{
+		delete[] static_cast<float*>(ptr);
+	});
+
+	auto p_arr = nb::ndarray<nb::numpy, float, nb::ndim<1>>(
+		p_host, { static_cast<size_t>(ne) }, p_owner
+	);
+	auto t_arr = nb::ndarray<nb::numpy, float, nb::ndim<1>>(
+		t_host, { static_cast<size_t>(ne) }, t_owner
+	);
+
+	return nb::make_tuple(p_arr, p_error, t_arr);
 }
 
 NB_MODULE(_virtex, m) {
